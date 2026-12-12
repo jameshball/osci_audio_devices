@@ -127,6 +127,37 @@ static int caGetNumChannels (AudioDeviceID deviceID, bool isInput)
     return total;
 }
 
+// An aggregate device lists its sub-device's input streams before its taps' streams,
+// so when the chosen output device has inputs of its own (an audio interface, BlackHole)
+// the tap is not the first input buffer. Returns the index of the first buffer of the
+// trailing streams that hold the tap's channels, and the layout for logging.
+static int caFindTapFirstInputBuffer(AudioDeviceID aggregateID, int tapChannels, String& layout) {
+    UInt32 size = 0;
+    if (caGetPropertyDataSize(aggregateID, kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeInput, size) != noErr) {
+        return 0;
+    }
+
+    HeapBlock<AudioBufferList> bufList;
+    bufList.calloc(size, 1);
+    if (caGetPropertyData(aggregateID, kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeInput, size, bufList) != noErr) {
+        return 0;
+    }
+
+    const int numBuffers = (int) bufList->mNumberBuffers;
+    for (int b = 0; b < numBuffers; ++b) {
+        layout << (b > 0 ? "," : "") << (int) bufList->mBuffers[b].mNumberChannels;
+    }
+
+    int channels = 0;
+    for (int b = numBuffers - 1; b >= 0; --b) {
+        channels += (int) bufList->mBuffers[b].mNumberChannels;
+        if (channels >= tapChannels) {
+            return b;
+        }
+    }
+    return 0;
+}
+
 //==============================================================================
 // MARK: - Process Enumeration
 //==============================================================================
@@ -529,10 +560,14 @@ struct ProcessTapBackend
         activeInputChannels  = numInputChannels;
         activeOutputChannels = numOutputChannels;
 
+        String inputLayout;
+        tapFirstInputBuffer = caFindTapFirstInputBuffer(aggregateDeviceID, availableInputChans, inputLayout);
+
         juce::Logger::writeToLog ("ProcessTap: startIO config: sampleRate=" + String (currentSampleRate)
                                   + " bufferSize=" + String (currentBufferSize)
                                   + " inChans=" + String (numInputChannels)
-                                  + " outChans=" + String (numOutputChannels));
+                                  + " outChans=" + String (numOutputChannels)
+                                  + " inputBuffers=[" + inputLayout + "] tapFirstInputBuffer=" + String (tapFirstInputBuffer));
 
 
         // Pre-allocate temp buffers with generous size to avoid allocation on audio thread.
@@ -704,7 +739,7 @@ struct ProcessTapBackend
         if (inInputData != nullptr)
         {
             int channelIndex = 0;
-            for (UInt32 b = 0; b < inInputData->mNumberBuffers && channelIndex < numInputChannels; ++b)
+            for (UInt32 b = (UInt32) tapFirstInputBuffer; b < inInputData->mNumberBuffers && channelIndex < numInputChannels; ++b)
             {
                 auto& abuf = inInputData->mBuffers[b];
                 const float* src = static_cast<const float*> (abuf.mData);
@@ -873,6 +908,7 @@ struct ProcessTapBackend
     int activeOutputChannels = 2;
     int numInputChannels = 2;
     int numOutputChannels = 2;
+    int tapFirstInputBuffer = 0;
     int currentBufferSize = 512;
     double currentSampleRate = 44100.0;
 
